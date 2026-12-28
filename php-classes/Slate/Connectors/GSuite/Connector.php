@@ -8,6 +8,8 @@ use Emergence\Connectors\IJob;
 use Emergence\Connectors\ISynchronize;
 use Emergence\Connectors\Mapping;
 use Emergence\KeyedDiff;
+use Emergence\Logger;
+use Emergence\People\IPerson;
 use Emergence\People\User;
 use Emergence\People\ContactPoint\Email AS EmailContactPoint;
 use Psr\Log\LogLevel;
@@ -18,6 +20,79 @@ class Connector extends AbstractConnector implements ISynchronize
 {
     public static $title = 'GSuite';
     public static $connectorId = 'gsuite';
+
+
+    // event handlers
+
+    /**
+     * Sign a person out of their Google account when their Slate account is locked
+     *
+     * Always reports a failure by returning it, because throwing would keep
+     * other connectors from being told about the lock.
+     *
+     * @return array|null outcome, or null when the connector is not configured
+     */
+    public static function onAccountLocked(IPerson $Person)
+    {
+        if (!API::$clientEmail || !API::$privateKey || !API::$domain || !API::$adminUser) {
+            return null;
+        }
+
+        try {
+            $userKey = static::getGoogleUserKey($Person);
+
+            if (!$userKey) {
+                return [
+                    'connector' => 'Google',
+                    'success' => false,
+                    'message' => 'No Google account is known for this person, so none was signed out.'
+                ];
+            }
+
+            API::signOutUser($userKey);
+        } catch (\Throwable $e) {
+            Logger::getLogger()->error('Could not sign a locked person out of Google', [
+                'exceptionClass' => get_class($e),
+                'exceptionMessage' => $e->getMessage()
+            ]);
+
+            return [
+                'connector' => 'Google',
+                'success' => false,
+                'message' => 'The Google account could not be signed out: ' . $e->getMessage()
+            ];
+        }
+
+        return [
+            'connector' => 'Google',
+            'success' => true,
+            'message' => 'The Google account was signed out everywhere.'
+        ];
+    }
+
+    /**
+     * Get what Google's API can find a person's account by: the ID recorded
+     * when the account was matched, or else their email address at the domain
+     *
+     * @return string|null
+     */
+    protected static function getGoogleUserKey(IPerson $Person)
+    {
+        $Mapping = Mapping::getByWhere([
+            'ContextClass' => $Person->getRootClass(),
+            'ContextID' => $Person->ID,
+            'Connector' => static::getConnectorId(),
+            'ExternalKey' => 'user[id]'
+        ]);
+
+        if ($Mapping && $Mapping->ExternalIdentifier) {
+            return (string)$Mapping->ExternalIdentifier;
+        }
+
+        $DomainEmailPoint = API::getDomainEmail($Person);
+
+        return $DomainEmailPoint ? (string)$DomainEmailPoint->address : null;
+    }
 
 
     // workflow implementations
