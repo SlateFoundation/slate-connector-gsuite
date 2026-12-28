@@ -13,6 +13,10 @@ This module uses **Domain-Wide Delegation** so that an administrator can connect
     - Discover existing Google accounts and match them to Slate users
 - Create Calender Events
     - [Create Section Event](http://forum.slate.is/t/gsuite-section-calendar-events/206) link added to section homepages automates creating a Google Calendar event with all students and teachers for the section added as guests and a Google Meet link attached
+- Sign Out Locked Accounts
+    - When an administrator [locks an account](https://github.com/SlateFoundation/slate/blob/develop/specs/behaviors/account-lock.md) in Slate, the person is signed out of their Google account on every device. It uses the `admin.directory.user.security` scope from the setup below
+    - The result is shown to the administrator. A failure does not undo the lock
+    - Signing out ends web and device sessions. It does not change the Google password or remove other apps' access to the account, so do both in the Google Admin console if someone else may know the password
 
 ## Setup
 

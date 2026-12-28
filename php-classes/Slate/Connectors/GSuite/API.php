@@ -28,6 +28,7 @@ class API
     // seconds
     public static $connectTimeout = 10;
     public static $authTimeout = 15;
+    public static $signOutTimeout = 15;
 
     public static $defaultLogger = Logger::class;
 
@@ -320,5 +321,20 @@ class API
     {
         $headers = static::getAuthorizationHeaders('https://www.googleapis.com/auth/admin.directory.user');
         return static::buildAndExecuteRequest('POST', "/admin/directory/v1/users", $data, $headers);
+    }
+
+    // Sign out user everywhere: https://developers.google.com/admin-sdk/directory/reference/rest/v1/users/signOut
+    public static function signOutUser($userKey)
+    {
+        $headers = static::getAuthorizationHeaders('https://www.googleapis.com/auth/admin.directory.user.security');
+
+        // the response body is empty
+        static::buildAndExecuteRequest(
+            'POST',
+            '/admin/directory/v1/users/' . rawurlencode((string)$userKey) . '/signOut',
+            null,
+            $headers,
+            ['timeout' => static::$signOutTimeout]
+        );
     }
 }
