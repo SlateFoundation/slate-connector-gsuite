@@ -25,6 +25,10 @@ class API
     public static $skew = 60;
     public static $expiry = 3600;
 
+    // seconds
+    public static $connectTimeout = 10;
+    public static $authTimeout = 15;
+
     public static $defaultLogger = Logger::class;
 
     /*
@@ -63,7 +67,7 @@ class API
         return $formattedHeaders;
     }
 
-    public static function buildRequest($method, $path, array $params = null, array $headers = [], array $options = [])
+    public static function buildRequest($method, $path, ?array $params = null, array $headers = [], array $options = [])
     {
         // build method
         $method = strtolower($method);
@@ -93,14 +97,14 @@ class API
         return new Request($method, $url, $headers, $body);
     }
 
-    public static function buildAndExecuteRequest($method, $path, array $params = null, array $headers = [], array $options = [])
+    public static function buildAndExecuteRequest($method, $path, ?array $params = null, array $headers = [], array $options = [])
     {
         $request = static::buildRequest($method, $path, $params, $headers, $options);
 
         return static::execute($request, $options);
     }
 
-    public static function execute(MessageInterface $Request, array $options = [], LoggerInterface $Logger = null)
+    public static function execute(MessageInterface $Request, array $options = [], ?LoggerInterface $Logger = null)
     {
         if (!$Logger) {
             $Logger = new static::$defaultLogger();
@@ -109,6 +113,13 @@ class API
         $Request = $Request->withAddedHeader('User-Agent', 'emergence');
         // configure curl
         $ch = curl_init((string)$Request->getUri());
+
+        // configure timeouts
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, static::$connectTimeout);
+
+        if (!empty($options['timeout'])) {
+            curl_setopt($ch, CURLOPT_TIMEOUT, $options['timeout']);
+        }
 
         // configure output
         if (!empty($options['outputPath'])) {
@@ -127,10 +138,8 @@ class API
                 curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
             }
 
-            $body = (string)$Request->getBody();
-            if ($body) {
-                curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
-            }
+            // set an empty body too, so that curl sends Content-Length: 0
+            curl_setopt($ch, CURLOPT_POSTFIELDS, (string)$Request->getBody());
         }
 
         // configure headers
@@ -139,24 +148,33 @@ class API
         // execute request
         $response = curl_exec($ch);
         $responseCode = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $curlError = curl_error($ch);
         curl_close($ch);
 
         // close output stream or parse response JSON
+        $responseData = null;
+
         if (isset($fp)) {
             fclose($fp);
-        } else {
+        } elseif (is_string($response) && $response !== '') {
             $responseData = json_decode($response, true);
         }
 
         // check for errors
+        if ($response === false) {
+            throw new \RuntimeException("Google API request failed: {$curlError}");
+        }
+
         if ($responseCode >= 400 || $responseCode < 200) {
             $errorMessage = null;
 
-            if (!empty($responseData)
-                && !empty($responseData['error'])
-                && !empty($responseData['error']['message'])
-            ) {
-                $errorMessage = $responseData['error']['message'];
+            // the token endpoint gives error as a string, others as an object
+            $error = is_array($responseData) ? ($responseData['error'] ?? null) : null;
+
+            if (is_array($error)) {
+                $errorMessage = $error['message'] ?? null;
+            } elseif (is_string($error)) {
+                $errorMessage = $responseData['error_description'] ?? $error;
             }
 
             throw new \RuntimeException(
@@ -172,7 +190,7 @@ class API
         return $responseData;
     }
 
-    public static function getDomainEmail(IPerson $User = null)
+    public static function getDomainEmail(?IPerson $User = null)
     {
         if (!$User) {
             $User = $GLOBALS['Session']->Person;
@@ -229,17 +247,19 @@ class API
                 'grant_type' => 'urn:ietf:params:oauth:grant-type:jwt-bearer'
             ];
 
-            $response = static::buildAndExecuteRequest('POST', '/oauth2/v4/token', $params);
-            $token = $response['access_token'];
+            $response = static::buildAndExecuteRequest('POST', '/oauth2/v4/token', $params, [], [
+                'timeout' => static::$authTimeout
+            ]);
+            $token = $response['access_token'] ?? null;
 
             if (!$token) {
-                throw new \Exception($response['error'] ?: 'Unable to get Access Token. Please contact an Administrator.');
+                throw new \Exception($response['error'] ?? 'Unable to get Access Token. Please contact an Administrator.');
             }
 
             Cache::store(
                 $cacheKey,
                 $token,
-                $response['expires_in'] - static::$skew
+                ($response['expires_in'] ?? static::$expiry) - static::$skew
             );
         }
 
