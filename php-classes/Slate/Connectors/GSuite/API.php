@@ -136,7 +136,8 @@ class API
             curl_setopt($ch, CURLOPT_POST, true);
 
             if ($method != 'post') {
-                curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
+                // method names are case-sensitive
+                curl_setopt($ch, CURLOPT_CUSTOMREQUEST, strtoupper($method));
             }
 
             // set an empty body too, so that curl sends Content-Length: 0
