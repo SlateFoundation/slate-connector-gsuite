@@ -2,7 +2,9 @@
 
 namespace Slate\Connectors\GSuite;
 
+use DB;
 use Slate;
+use Slate\People\AccountLock\AccountLocker;
 use Emergence\Connectors\AbstractConnector;
 use Emergence\Connectors\IJob;
 use Emergence\Connectors\ISynchronize;
@@ -21,6 +23,33 @@ class Connector extends AbstractConnector implements ISynchronize
     public static $title = 'GSuite';
     public static $connectorId = 'gsuite';
 
+    /**
+     * Give people's Google accounts the passwords they set in Slate, and a
+     * random password while their Slate account is locked
+     */
+    public static $pushPasswords = false;
+
+    /**
+     * Also do so for people whose Google account has not been mapped, finding
+     * it by their email address at the domain.
+     *
+     * Only safe where people cannot change their own email address in Slate:
+     * someone who can may enter another person's address, and would then set
+     * the password of that person's Google account.
+     */
+    public static $pushPasswordsByEmail = false;
+
+    /**
+     * Requests in a row that Google may leave unanswered before the rest of a
+     * batch is given up
+     */
+    public static $maxPasswordTimeouts = 3;
+
+    /**
+     * Passwords set during this request, by object id of the user. Memory only.
+     */
+    protected static $pendingPasswords = [];
+
 
     // event handlers
 
@@ -34,7 +63,7 @@ class Connector extends AbstractConnector implements ISynchronize
      */
     public static function onAccountLocked(IPerson $Person)
     {
-        if (!API::$clientEmail || !API::$privateKey || !API::$domain || !API::$adminUser) {
+        if (!static::isConfigured()) {
             return null;
         }
 
@@ -71,12 +100,287 @@ class Connector extends AbstractConnector implements ISynchronize
     }
 
     /**
+     * Give a person's Google account a random password that nobody sees when
+     * their Slate account is locked. Kept apart from onAccountLocked so that
+     * each succeeds, fails and is reported on its own.
+     *
+     * @return array|null outcome, or null when turned off or not configured
+     */
+    public static function onAccountLockedSetPassword(IPerson $Person)
+    {
+        if (!static::$pushPasswords || !static::isConfigured()) {
+            return null;
+        }
+
+        $hasMutex = false;
+
+        try {
+            $userKey = static::getGooglePasswordUserKey($Person);
+
+            if (!$userKey) {
+                return [
+                    'connector' => 'Google password',
+                    'success' => false,
+                    'message' => 'No Google account is linked to this person, so no Google password was changed.'
+                ];
+            }
+
+            // Wait for a password that is on its way to Google, so that this
+            // one lands last. Go ahead regardless if that takes too long.
+            $hasMutex = static::acquirePasswordMutex($Person->ID, API::$passwordTimeout + 5);
+
+            API::setUserPassword($userKey, bin2hex(random_bytes(32)));
+        } catch (\Throwable $e) {
+            static::logPasswordFailure('Could not replace the Google password of a locked person', $Person->ID, $e);
+
+            return [
+                'connector' => 'Google password',
+                'success' => false,
+                'message' => 'Google did not confirm that the password was replaced: ' . $e->getMessage()
+            ];
+        } finally {
+            if ($hasMutex) {
+                static::releasePasswordMutex($Person->ID);
+            }
+        }
+
+        return [
+            'connector' => 'Google password',
+            'success' => true,
+            'message' => 'The Google password was replaced with a random one. It stays that way until the person sets a new password in Slate.'
+        ];
+    }
+
+    /**
+     * Remember a password that was just set on a user, to be pushed at the
+     * end of the request if it was saved by then.
+     *
+     * Called by User::$onPasswordSet before the user is saved, from a stack
+     * that holds the clear password: must not log, throw or call Google.
+     */
+    public static function onPasswordSet(
+        #[\SensitiveParameter]
+        $password,
+        User $User
+    ) {
+        if (!static::$pushPasswords || !static::isConfigured()) {
+            return;
+        }
+
+        $password = (string)$password;
+
+        // logging in with a password that has an old SHA-1 hash stores the
+        // same password again with a newer hash, which is not a change
+        $originalValues = $User->originalValues;
+        $originalHash = isset($originalValues['Password']) ? (string)$originalValues['Password'] : '';
+
+        if ($originalHash !== '' && hash_equals(strtolower($originalHash), sha1($password))) {
+            return;
+        }
+
+        if (!static::$pendingPasswords) {
+            register_shutdown_function(function () {
+                // whoever is waiting for the page need not wait for Google
+                ignore_user_abort(true);
+
+                if (function_exists('fastcgi_finish_request')) {
+                    fastcgi_finish_request();
+                }
+
+                static::pushPendingPasswords();
+            });
+        }
+
+        // a later password for the same user replaces an earlier one
+        static::$pendingPasswords[spl_object_id($User)] = [
+            'User' => $User,
+            'hash' => (string)$User->Password,
+            'password' => $password
+        ];
+    }
+
+    /**
+     * Push the passwords set during this request that were really saved
+     *
+     * Runs once the request is over, because only then is it known whether a
+     * password was saved, and whether a lock was lifted: redeeming an unlock
+     * code saves the new password before it lifts the lock.
+     *
+     * No method that logs may take a password as an argument, because the
+     * logger writes the arguments of its callers.
+     */
+    public static function pushPendingPasswords()
+    {
+        $timeouts = 0;
+
+        while (static::$pendingPasswords) {
+            $key = array_key_first(static::$pendingPasswords);
+
+            try {
+                static::pushPendingPassword($key);
+                $timeouts = 0;
+            } catch (\Throwable $e) {
+                static::logPasswordFailure(
+                    'Could not set a Google password to the one set in Slate',
+                    static::$pendingPasswords[$key]['User']->ID,
+                    $e
+                );
+
+                // an answer from Google carries its HTTP status as the code
+                $timeouts = $e->getCode() ? 0 : $timeouts + 1;
+            }
+
+            unset(static::$pendingPasswords[$key]);
+
+            if ($timeouts >= static::$maxPasswordTimeouts && static::$pendingPasswords) {
+                Logger::getLogger()->error('Gave up setting Google passwords, because Google cannot be reached', [
+                    'personIds' => array_values(array_map(function ($pending) {
+                        return $pending['User']->ID;
+                    }, static::$pendingPasswords))
+                ]);
+
+                static::$pendingPasswords = [];
+            }
+        }
+    }
+
+    protected static function pushPendingPassword($key)
+    {
+        $User = static::$pendingPasswords[$key]['User'];
+
+        if (!static::isPendingPasswordSaved($key)) {
+            return;
+        }
+
+        if (!$userKey = static::getGooglePasswordUserKey($User)) {
+            Logger::getLogger()->info('Did not push a password to Google, because no Google account is linked', [
+                'personId' => $User->ID
+            ]);
+            return;
+        }
+
+        // Google's limits: 8 to 100 ASCII characters
+        if (!preg_match('/^[\x20-\x7E]{8,100}$/D', static::$pendingPasswords[$key]['password'])) {
+            throw new \UnexpectedValueException('Google only accepts passwords of 8 to 100 ASCII characters', 400);
+        }
+
+        // get this from Google before others have to wait for the mutex
+        API::getAccessToken(API::USER_SCOPE);
+
+        if (!static::acquirePasswordMutex($User->ID, API::$passwordTimeout + 5)) {
+            throw new \RuntimeException('Another request is changing the password', 409);
+        }
+
+        try {
+            // a lock or another change may have come in since
+            if (!static::isPendingPasswordSaved($key)) {
+                return;
+            }
+
+            if (class_exists(AccountLocker::class) && AccountLocker::isLocked((int)$User->ID)) {
+                Logger::getLogger()->info('Did not push a password to Google, because the account is locked', [
+                    'personId' => $User->ID
+                ]);
+                return;
+            }
+
+            API::setUserPassword($userKey, static::$pendingPasswords[$key]['password']);
+        } finally {
+            static::releasePasswordMutex($User->ID);
+        }
+
+        Logger::getLogger()->info('Set a Google password to the one set in Slate', [
+            'personId' => $User->ID
+        ]);
+    }
+
+    /**
+     * Whether the database holds the very hash that was made when the
+     * password was set. Each hash has its own salt, so this is false if the
+     * save failed or never came, and if the password has changed since.
+     */
+    protected static function isPendingPasswordSaved($key)
+    {
+        $User = static::$pendingPasswords[$key]['User'];
+
+        return $User->ID && static::$pendingPasswords[$key]['hash'] === DB::oneValue(
+            'SELECT Password FROM `%s` WHERE ID = %u',
+            [User::$tableName, $User->ID]
+        );
+    }
+
+    /**
+     * One change of a person's Google password at a time, so that a lock and
+     * a new password in parallel requests cannot reach Google in the wrong order
+     */
+    protected static function acquirePasswordMutex($personId, $timeout)
+    {
+        return '1' === (string)DB::oneValue(sprintf(
+            'SELECT GET_LOCK(SHA1(CONCAT(DATABASE(), "/gsuite-password/", %u)), %u)',
+            $personId,
+            $timeout
+        ));
+    }
+
+    protected static function releasePasswordMutex($personId)
+    {
+        DB::oneValue(sprintf(
+            'SELECT RELEASE_LOCK(SHA1(CONCAT(DATABASE(), "/gsuite-password/", %u)))',
+            $personId
+        ));
+    }
+
+    /**
+     * Log a failure without the exception itself, whose trace holds arguments
+     */
+    protected static function logPasswordFailure($message, $personId, \Throwable $e)
+    {
+        Logger::getLogger()->error($message, [
+            'personId' => $personId,
+            'exceptionClass' => get_class($e),
+            'exceptionMessage' => $e->getMessage()
+        ]);
+    }
+
+    protected static function isConfigured()
+    {
+        return API::$clientEmail && API::$privateKey && API::$domain && API::$adminUser;
+    }
+
+    /**
      * Get what Google's API can find a person's account by: the ID recorded
      * when the account was matched, or else their email address at the domain
      *
      * @return string|null
      */
     protected static function getGoogleUserKey(IPerson $Person)
+    {
+        if ($mappedId = static::getMappedGoogleId($Person)) {
+            return $mappedId;
+        }
+
+        $DomainEmailPoint = API::getDomainEmail($Person);
+
+        return $DomainEmailPoint ? (string)$DomainEmailPoint->address : null;
+    }
+
+    /**
+     * Like getGoogleUserKey, but goes by email address only if the site has
+     * decided that those can be trusted for setting a password
+     *
+     * @return string|null
+     */
+    protected static function getGooglePasswordUserKey(IPerson $Person)
+    {
+        return static::$pushPasswordsByEmail
+            ? static::getGoogleUserKey($Person)
+            : static::getMappedGoogleId($Person);
+    }
+
+    /**
+     * @return string|null
+     */
+    protected static function getMappedGoogleId(IPerson $Person)
     {
         $Mapping = Mapping::getByWhere([
             'ContextClass' => $Person->getRootClass(),
@@ -85,13 +389,7 @@ class Connector extends AbstractConnector implements ISynchronize
             'ExternalKey' => 'user[id]'
         ]);
 
-        if ($Mapping && $Mapping->ExternalIdentifier) {
-            return (string)$Mapping->ExternalIdentifier;
-        }
-
-        $DomainEmailPoint = API::getDomainEmail($Person);
-
-        return $DomainEmailPoint ? (string)$DomainEmailPoint->address : null;
+        return $Mapping && $Mapping->ExternalIdentifier ? (string)$Mapping->ExternalIdentifier : null;
     }
 
 

@@ -16,7 +16,9 @@ This module uses **Domain-Wide Delegation** so that an administrator can connect
 - Sign Out Locked Accounts
     - When an administrator [locks an account](https://github.com/SlateFoundation/slate/blob/develop/specs/behaviors/account-lock.md) in Slate, the person is signed out of their Google account on every device. It uses the `admin.directory.user.security` scope from the setup below
     - The result is shown to the administrator. A failure does not undo the lock
-    - Signing out ends web and device sessions. It does not change the Google password or remove other apps' access to the account, so do both in the Google Admin console if someone else may know the password
+    - Signing out ends web and device sessions. It does not change the Google password or remove other apps' access to the account, so do both in the Google Admin console if someone else may know the password. With [password push](#password-push) turned on, the password is replaced too
+- Push Passwords (off by default)
+    - When someone sets a new password in Slate, their Google account gets the same one. See [Password Push](#password-push)
 
 ## Setup
 
@@ -49,6 +51,51 @@ This module uses **Domain-Wide Delegation** so that an administrator can connect
 
 Access the connector at <https://myschool.example.org/connectors/gsuite>
 
+### Password Push
+
+While this is on:
+
+- **A new password in Slate** is set on the person's Google account too, once Slate has saved it. This covers every way of setting one, including temporary passwords and imports
+- **Locking an account** in Slate gives the Google account a random password that nobody sees. The person's next new password in Slate replaces it. Lifting a lock without a code does not set a password, so the person must then set a new one to use Google again
+- **A password set while the account is locked** is not sent to Google
+
+To turn it on:
+
+1. Run **Push Users** from the connector first, in pretend mode and then for real. It maps people to their Google accounts, and only mapped accounts get passwords. Check the matches, now and each time you run it: whoever is mapped to a Google account can set its password from Slate, and people are also matched by an email address they can change themselves
+2. Create `php-config/Slate/Connectors/GSuite/Connector.config.d/passwords.php`:
+
+    ```php
+    <?php
+
+    Slate\Connectors\GSuite\Connector::$pushPasswords = true;
+    ```
+
+3. Consider setting `Emergence\People\User::$minPasswordLength` to at least 8, because Google refuses shorter passwords
+
+To turn it off, remove the file or set the value to `false`. Google accounts keep the passwords they have, so a person who is locked at that time keeps the random one until it is reset in Google.
+
+Turning it on changes no password by itself. A Google account gets the Slate password the next time one is set.
+
+What to know before turning it on:
+
+- **Google failures never affect Slate.** The push runs after the response has been sent, so the person sees no warning. The site log has a line with the person's ID and Google's reason, and never the password. The push is not tried again; the person has to set a new password in Slate once more
+- **Google's limits apply.** It takes 8 to 100 ASCII characters. Anything else is not sent, and the Google account keeps its old password
+- **Administrators are not treated differently.** Google lets only a super administrator change another administrator's password, so it depends on the role of `API::$adminUser`. If that is a super administrator, the Slate password of a mapped Google administrator opens Google as well
+- **Slate administrators gain reach.** Whoever can set a person's password in Slate can set it on that person's Google account
+- **Google may keep existing sessions.** The API does not promise that a new password ends them. Only locking also signs the person out
+- **Mapping is required by default.** `Connector::$pushPasswordsByEmail = true` also finds unmapped accounts by the person's email address at the domain. Use it only if people cannot change their own email address in Slate, which they can by default. Otherwise anyone could enter a colleague's address and set the password of that Google account
+- **`User::$onPasswordSet` is used.** The connector keeps a callable that is already there and calls it first. A site that assigns its own later, such as in `php-config/Emergence/People/User.config.php`, must call the earlier one or nothing is pushed
+
 ### Calendar Event Creator
 
 Access the **Create Section Event** button from the sidebar on any section's homepage.
+
+## Tests
+
+`tests/password-push.php` runs the password push and the lock handlers against a fake Google and a fake database. It needs only PHP 8.2 or later with curl:
+
+```bash
+docker run --rm -v "$PWD:/c:ro" php:8.3-cli php /c/tests/password-push.php
+```
+
+Set `SLATE_USER_CLASS` to the path of Slate's `php-classes/Emergence/People/User.php` to run it with that class in place of the test's own copy.
