@@ -1,8 +1,8 @@
 <?php
 
 /**
- * Runs Push Users against a fake Google and a fake database, to check which
- * mappings it leaves: php tests/push-users.php
+ * Runs Push Users against a fake Google and a fake database, to check whom it
+ * covers and which mappings it leaves: php tests/push-users.php
  *
  * The connector is the real one. Fakes stand in for the framework and for the
  * API class, so nothing leaves the machine.
@@ -28,12 +28,14 @@ namespace {
         public static $mappings = [];    // ID => row
         public static $writes = 0;       // to mappings
         public static $created = 0;      // Google accounts
+        public static $patched = [];     // Google ids
         public static $createFails;      // null, 'exception', 'error' or 'empty'
 
         public static function reset()
         {
             self::$users = self::$googleUsers = self::$mappings = [];
             self::$writes = self::$created = 0;
+            self::$patched = [];
             self::$createFails = null;
         }
     }
@@ -147,10 +149,23 @@ namespace Emergence\People {
         public $FirstName = 'Some';
         public $LastName = 'One';
         public $PreferredName;
+        public $AccountLevel = 'User';
         public $email;
 
         public static function getRootClass() { return 'Emergence\People\Person'; }
-        public static function getAllByWhere($conditions) { return \World::$users; }
+
+        public static function getAllByWhere($conditions)
+        {
+            if (!preg_match('/^Username IS NOT NULL AND AccountLevel NOT IN \(("\w+"(?:, "\w+")*)\)$/', $conditions, $matches)) {
+                throw new \Exception("Cannot evaluate: $conditions");
+            }
+            $excludedLevels = json_decode("[$matches[1]]");
+
+            return array_values(array_filter(\World::$users, function ($User) use ($excludedLevels) {
+                return $User->Username !== null && !in_array($User->AccountLevel, $excludedLevels, true);
+            }));
+        }
+
         public static function generatePassword() { return 'generated'; }
     }
 }
@@ -160,7 +175,12 @@ namespace Slate\Connectors\GSuite {
     {
         public static function getAllUsers($params) { return \World::$googleUsers; }
         public static function getDomainEmail($User) { return $User->email ? (object)['address' => $User->email] : null; }
-        public static function patchUser($userKey, $data) { return []; }
+
+        public static function patchUser($userKey, $data)
+        {
+            \World::$patched[] = $userKey;
+            return [];
+        }
 
         public static function createUser($data)
         {
@@ -376,6 +396,43 @@ namespace {
     check('is saved for an account that is found', mappings($Matched) === [1 => ['live', 'matching']]);
     check('is saved for an account that is created', mappings($Unmatched) === [2 => ['created-1', 'creation']]);
     check('is counted as before', ($results['mapping'] ?? null) === ['saved-from-match' => 1, 'saved-from-create' => 1]);
+
+    foreach (['Disabled', 'Contact'] as $accountLevel) {
+        scenario("People at the account level $accountLevel");
+        google('live-1', 'matched');
+        google('live-2', 'mailbox');
+        google('live-3', 'linked');
+        $people = [
+            person('matched'),
+            person('other-name', [], 'mailbox@example.org'),
+            person('linked', ['live-3']),
+            person('stale', ['stale-1', 'stale-2']),
+            person('new')
+        ];
+        foreach ($people as $User) {
+            $User->AccountLevel = $accountLevel;
+            $User->LastName = 'Changed';
+        }
+        $before = World::$mappings;
+        [$results, $Job] = push();
+        check('get no account', !World::$created);
+        check('keep their account as it is', !World::$patched);
+        check('keep their mappings as they are', !World::$writes && World::$mappings === $before);
+        check('are not counted', !isset($results['analyzed']['local']) && !isset($results['outcome']));
+        [$results, $Job] = push(true);
+        check('are left out when pretending too', !isset($Job->log['warning']) && count($Job->log['notice']) === 1 && !isset($results['outcome']));
+    }
+
+    foreach (['User', 'Staff', 'Administrator', 'Developer'] as $accountLevel) {
+        scenario("People at the account level $accountLevel");
+        google('live', 'linked');
+        $Linked = person('linked', ['live']);
+        $New = person('new');
+        $Linked->AccountLevel = $New->AccountLevel = $accountLevel;
+        $Linked->LastName = 'Changed';
+        push();
+        check('are pushed', World::$created === 1 && World::$patched === ['live'] && mappings($New) === [2 => ['created-1', 'creation']]);
+    }
 
     echo $failures ? "\n$failures FAILED\n" : "\nAll passed\n";
     exit($failures ? 1 : 0);
