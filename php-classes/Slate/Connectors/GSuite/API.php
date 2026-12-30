@@ -15,6 +15,8 @@ use Psr\Log\LoggerInterface;
 
 class API
 {
+    const USER_SCOPE = 'https://www.googleapis.com/auth/admin.directory.user';
+
     public static $clientId;
     public static $clientEmail;
     public static $privateKey;
@@ -29,6 +31,7 @@ class API
     public static $connectTimeout = 10;
     public static $authTimeout = 15;
     public static $signOutTimeout = 15;
+    public static $passwordTimeout = 10;
 
     public static $defaultLogger = Logger::class;
 
@@ -68,8 +71,14 @@ class API
         return $formattedHeaders;
     }
 
-    public static function buildRequest($method, $path, ?array $params = null, array $headers = [], array $options = [])
-    {
+    public static function buildRequest(
+        $method,
+        $path,
+        #[\SensitiveParameter]
+        ?array $params = null,
+        array $headers = [],
+        array $options = []
+    ) {
         // build method
         $method = strtolower($method);
         // build url
@@ -98,15 +107,25 @@ class API
         return new Request($method, $url, $headers, $body);
     }
 
-    public static function buildAndExecuteRequest($method, $path, ?array $params = null, array $headers = [], array $options = [])
-    {
+    public static function buildAndExecuteRequest(
+        $method,
+        $path,
+        #[\SensitiveParameter]
+        ?array $params = null,
+        array $headers = [],
+        array $options = []
+    ) {
         $request = static::buildRequest($method, $path, $params, $headers, $options);
 
         return static::execute($request, $options);
     }
 
-    public static function execute(MessageInterface $Request, array $options = [], ?LoggerInterface $Logger = null)
-    {
+    public static function execute(
+        #[\SensitiveParameter]
+        MessageInterface $Request,
+        array $options = [],
+        ?LoggerInterface $Logger = null
+    ) {
         if (!$Logger) {
             $Logger = new static::$defaultLogger();
         }
@@ -136,7 +155,8 @@ class API
             curl_setopt($ch, CURLOPT_POST, true);
 
             if ($method != 'post') {
-                curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
+                // method names are case-sensitive
+                curl_setopt($ch, CURLOPT_CUSTOMREQUEST, strtoupper($method));
             }
 
             // set an empty body too, so that curl sends Content-Length: 0
@@ -314,6 +334,43 @@ class API
     {
         $headers = static::getAuthorizationHeaders('https://www.googleapis.com/auth/admin.directory.user');
         return static::buildAndExecuteRequest('PATCH', "/admin/directory/v1/users/$userKey", $data, $headers);
+    }
+
+    /**
+     * Set a user's password. Never creates a user: Google answers 404 for an
+     * unknown one.
+     *
+     * Sent as clear text over TLS and not as a hash, because Google cannot
+     * apply its length and strength rules to a hash.
+     *
+     * The attributes in this class keep the password out of stack traces. They
+     * are on lines of their own so that PHP 7 reads them as comments.
+     *
+     * @see https://developers.google.com/workspace/admin/directory/v1/guides/manage-users
+     */
+    public static function setUserPassword(
+        $userKey,
+        #[\SensitiveParameter]
+        $password
+    ) {
+        $headers = static::getAuthorizationHeaders(static::USER_SCOPE);
+
+        try {
+            static::buildAndExecuteRequest(
+                'PATCH',
+                '/admin/directory/v1/users/' . rawurlencode((string)$userKey),
+                ['password' => (string)$password],
+                $headers,
+                ['timeout' => static::$passwordTimeout]
+            );
+        } catch (\Exception $e) {
+            // in case the answer repeats what was sent; the original is not
+            // chained, because its message would come along
+            throw new \RuntimeException(
+                str_replace((string)$password, '[password]', $e->getMessage()),
+                $e->getCode()
+            );
+        }
     }
 
     // Create user: https://developers.google.com/admin-sdk/directory/v1/reference/users/insert
