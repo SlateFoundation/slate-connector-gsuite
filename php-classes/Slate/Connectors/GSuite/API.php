@@ -16,6 +16,7 @@ use Psr\Log\LoggerInterface;
 class API
 {
     const USER_SCOPE = 'https://www.googleapis.com/auth/admin.directory.user';
+    const USER_SECURITY_SCOPE = 'https://www.googleapis.com/auth/admin.directory.user.security';
 
     public static $clientId;
     public static $clientEmail;
@@ -351,7 +352,8 @@ class API
     public static function setUserPassword(
         $userKey,
         #[\SensitiveParameter]
-        $password
+        $password,
+        $timeout = null
     ) {
         $headers = static::getAuthorizationHeaders(static::USER_SCOPE);
 
@@ -361,7 +363,7 @@ class API
                 '/admin/directory/v1/users/' . rawurlencode((string)$userKey),
                 ['password' => (string)$password],
                 $headers,
-                ['timeout' => static::$passwordTimeout]
+                ['timeout' => $timeout ?: static::$passwordTimeout]
             );
         } catch (\Exception $e) {
             // in case the answer repeats what was sent; the original is not
@@ -381,9 +383,9 @@ class API
     }
 
     // Sign out user everywhere: https://developers.google.com/admin-sdk/directory/reference/rest/v1/users/signOut
-    public static function signOutUser($userKey)
+    public static function signOutUser($userKey, $timeout = null)
     {
-        $headers = static::getAuthorizationHeaders('https://www.googleapis.com/auth/admin.directory.user.security');
+        $headers = static::getAuthorizationHeaders(static::USER_SECURITY_SCOPE);
 
         // the response body is empty
         static::buildAndExecuteRequest(
@@ -391,7 +393,7 @@ class API
             '/admin/directory/v1/users/' . rawurlencode((string)$userKey) . '/signOut',
             null,
             $headers,
-            ['timeout' => static::$signOutTimeout]
+            ['timeout' => $timeout ?: static::$signOutTimeout]
         );
     }
 }

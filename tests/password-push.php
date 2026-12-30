@@ -21,7 +21,8 @@ namespace {
     {
         public static $rows = [];      // ID => saved password hash
         public static $locked = [];    // IDs
-        public static $mappings = [];  // ID => Google id
+        public static $mappings = [];  // ID => Google id, or several
+        public static $clock = 1000;
         public static $mutexes = [];
         public static $mutexAvailable = true;
         public static $requests = [];  // what reached Google
@@ -166,14 +167,16 @@ namespace Emergence\Connectors {
     {
         public $ExternalIdentifier;
 
-        public static function getByWhere($conditions)
+        // each person's Google ids are listed oldest first
+        public static function getAllByWhere($conditions, $options = [])
         {
-            if (!isset(\World::$mappings[$conditions['ContextID']])) {
-                return null;
+            $Mappings = [];
+            foreach ((array)(\World::$mappings[$conditions['ContextID']] ?? []) as $id) {
+                $Mapping = new self();
+                $Mapping->ExternalIdentifier = $id;
+                $Mappings[] = $Mapping;
             }
-            $Mapping = new self();
-            $Mapping->ExternalIdentifier = \World::$mappings[$conditions['ContextID']];
-            return $Mapping;
+            return ($options['order'] ?? null) === ['ID' => 'DESC'] ? array_reverse($Mappings) : $Mappings;
         }
     }
 }
@@ -319,9 +322,12 @@ namespace Slate\Connectors\GSuite {
         if ($response === null) {
             $response = strpos($ch->url, '/token') ? [200, '{"access_token":"t","expires_in":3600}'] : [200, '{}'];
         }
+        \World::$clock += $response ? 0 : $request['timeout'];
         $ch->status = $response ? $response[0] : 0;
         return $response ? $response[1] : false;
     }
+
+    function microtime($asFloat) { return (float)\World::$clock; }
 
     function register_shutdown_function($callback) { \World::$shutdown[] = $callback; }
 }
@@ -589,6 +595,80 @@ namespace {
     World::$mutexAvailable = false;
     $results = lock(person());
     check('goes ahead', $results['Google password']['success'] && World::sent('PATCH'));
+
+    // answers for the changes to each account, by Google id
+    $answer = function ($responses) {
+        World::$respond = function ($request) use ($responses) {
+            preg_match('~/users/([^/]+)~', $request['url'], $matches);
+            return $responses[$matches[1] ?? ''] ?? null;
+        };
+    };
+    $accounts = function ($method, $pathEnd = '') {
+        return array_map(function ($request) {
+            preg_match('~/users/([^/]+)~', $request['url'], $matches);
+            return $matches[1];
+        }, World::sent($method, $pathEnd));
+    };
+    $gone = [404, '{"error":{"message":"Resource Not Found: userKey"}}'];
+    $down = [503, '{"error":{"message":"Backend Error"}}'];
+
+    foreach ([
+        // name => [answers, lock succeeds, in both messages, push is logged as]
+        'both live' => [[], true, '2 Google accounts', '[info] '],
+        'the oldest gone' => [['old' => $gone], true, 'no longer knows 1 other linked account.', '[warning] '],
+        'the newest gone' => [['new' => $gone], true, 'no longer knows 1 other linked account.', '[warning] '],
+        'the newest failing' => [['new' => $down], false, '1 of 2 accounts succeeded, 1 failed and 0 were not found. Google API request failed with error: Backend Error', '[error] '],
+        'one failing, one gone' => [['new' => $gone, 'old' => $down], false, '0 of 2 accounts succeeded, 1 failed and 1 were not found.', '[error] '],
+        'both gone' => [['new' => $gone, 'old' => $gone], false, '0 of 2 accounts succeeded, 0 failed and 2 were not found.', '[error] ']
+    ] as $name => [$responses, $succeeds, $message, $logged]) {
+        scenario("Two Google accounts, $name");
+        $User = person(['old', 'new']);
+        $answer($responses);
+        $User->setClearPassword(SECRET);
+        $User->save();
+        $before = strlen(World::$log);
+        World::endRequest();
+        $log = substr(World::$log, $before);
+        check('a new password goes to both, newest first', $accounts('PATCH') === ['new', 'old'] && World::passwordsSent() === [SECRET, SECRET]);
+        check('that is logged with the person', strpos($log, $logged) !== false && strpos($log, '[personId] => ' . $User->ID) !== false
+            && ($logged === '[error] ') === (strpos($log, '[error] ') !== false));
+
+        World::$requests = [];
+        $results = lock($User);
+        check('a lock changes the password of both and signs out both', $accounts('PATCH') === ['new', 'old'] && $accounts('POST', '/signOut') === ['new', 'old']);
+        check('they get different random passwords', count(array_unique(World::passwordsSent())) === 2 && !in_array(SECRET, World::passwordsSent()));
+        foreach ($results as $connector => $result) {
+            check("$connector: reported as " . ($succeeds ? 'a success' : 'a failure') . ', with what happened', $result['success'] === $succeeds && strpos($result['message'], $message) !== false);
+        }
+        $clear = array_merge($clear, World::passwordsSent());
+        check('releases the mutex', !World::$mutexes);
+    }
+
+    scenario('One Google account that is gone');
+    $answer(['google-1' => $gone]);
+    $results = lock(person());
+    check('is reported as before', $results['Google password']['message'] === 'Google did not confirm that the password was replaced: Google API request failed with error: Resource Not Found: userKey'
+        && $results['Google']['message'] === 'The Google account could not be signed out: Google API request failed with error: Resource Not Found: userKey');
+
+    foreach ([1, 2, 4, 40] as $count) {
+        scenario("A lock with $count Google account" . ($count > 1 ? 's' : '') . ' and no answer');
+        World::$respond = function ($request) { return strpos($request['url'], '/users/') ? false : null; };
+        $User = person(array_map(function ($i) { return "google-$i"; }, range(1, $count)));
+        $started = World::$clock;
+        $results = lock($User);
+        $most = (API::$passwordTimeout + API::$signOutTimeout) * ($count > 1 ? 2 : 1);
+        check('takes ' . (World::$clock - $started) . " seconds, at most $most", World::$clock - $started <= $most);
+        check('fails', !$results['Google password']['success'] && !$results['Google']['success']);
+        check('tries every account' . ($count > 4 ? ' it has time for' : ''), $count > 4 || count(World::sent('PATCH')) === $count && count(World::sent('POST', '/signOut')) === $count);
+    }
+
+    scenario('Mapped accounts that are gone, with an email address that the site trusts');
+    Connector::$pushPasswordsByEmail = true;
+    $answer(['old' => $gone, 'new' => $gone]);
+    $User = person(['old', 'new']);
+    $User->PrimaryEmail = new Email('some.one@example.org');
+    lock($User);
+    check('do not make it fall back to the address', $accounts('PATCH') === ['new', 'old'] && $accounts('POST', '/signOut') === ['new', 'old']);
 
     scenario('The password requirements');
     $source = Slate\People\PasswordRequirements::$sources['gsuite'];

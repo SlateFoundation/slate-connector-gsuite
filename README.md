@@ -14,7 +14,7 @@ This module uses **Domain-Wide Delegation** so that an administrator can connect
 - Create Calender Events
     - [Create Section Event](http://forum.slate.is/t/gsuite-section-calendar-events/206) link added to section homepages automates creating a Google Calendar event with all students and teachers for the section added as guests and a Google Meet link attached
 - Sign Out Locked Accounts
-    - When an administrator [locks an account](https://github.com/SlateFoundation/slate/blob/develop/specs/behaviors/account-lock.md) in Slate, the person is signed out of their Google account on every device. It uses the `admin.directory.user.security` scope from the setup below
+    - When an administrator [locks an account](https://github.com/SlateFoundation/slate/blob/develop/specs/behaviors/account-lock.md) in Slate, the person is signed out of their Google account on every device. If several accounts are mapped to the person, this goes for each of them. It uses the `admin.directory.user.security` scope from the setup below
     - The result is shown to the administrator. A failure does not undo the lock
     - Signing out ends web and device sessions. It does not change the Google password or remove other apps' access to the account, so do both in the Google Admin console if someone else may know the password. With [password push](#password-push) turned on, the password is replaced too
 - Push Passwords (off by default)
@@ -58,6 +58,7 @@ While this is on:
 - **A new password in Slate** is set on the person's Google account too, once Slate has saved it. This covers every way of setting one, including temporary passwords and imports
 - **Locking an account** in Slate gives the Google account a random password that nobody sees. The person's next new password in Slate replaces it. Lifting a lock without a code does not set a password, so the person must then set a new one to use Google again
 - **A password set while the account is locked** is not sent to Google
+- **A person with several mapped accounts** has the password changed on every one of them, newest mapping first. An account that no longer exists at Google is skipped, as long as another one works
 
 To turn it on:
 

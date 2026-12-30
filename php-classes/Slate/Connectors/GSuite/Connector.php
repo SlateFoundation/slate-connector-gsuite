@@ -54,7 +54,8 @@ class Connector extends AbstractConnector implements ISynchronize
     // event handlers
 
     /**
-     * Sign a person out of their Google account when their Slate account is locked
+     * Sign a person out of every Google account linked to them when their
+     * Slate account is locked
      *
      * Always reports a failure by returning it, because throwing would keep
      * other connectors from being told about the lock.
@@ -68,9 +69,9 @@ class Connector extends AbstractConnector implements ISynchronize
         }
 
         try {
-            $userKey = static::getGoogleUserKey($Person);
+            $userKeys = static::getGoogleUserKeys($Person);
 
-            if (!$userKey) {
+            if (!$userKeys) {
                 return [
                     'connector' => 'Google',
                     'success' => false,
@@ -78,9 +79,20 @@ class Connector extends AbstractConnector implements ISynchronize
                 ];
             }
 
-            API::signOutUser($userKey);
+            // without this, no account can be signed out
+            API::getAccessToken(API::USER_SECURITY_SCOPE);
+
+            $outcome = static::forEachAccount($userKeys, API::$signOutTimeout, function ($userKey, $timeout) {
+                API::signOutUser($userKey, $timeout);
+            });
+            static::logMissingAccounts($Person->ID, $outcome);
+
+            if ($outcome['failure']) {
+                throw $outcome['failure'];
+            }
         } catch (\Throwable $e) {
             Logger::getLogger()->error('Could not sign a locked person out of Google', [
+                'personId' => $Person->ID,
                 'exceptionClass' => get_class($e),
                 'exceptionMessage' => $e->getMessage()
             ]);
@@ -88,20 +100,28 @@ class Connector extends AbstractConnector implements ISynchronize
             return [
                 'connector' => 'Google',
                 'success' => false,
-                'message' => 'The Google account could not be signed out: ' . $e->getMessage()
+                'message' => (
+                    count($userKeys ?? []) > 1
+                    ? 'Not every Google account linked to this person was signed out: '
+                    : 'The Google account could not be signed out: '
+                ) . $e->getMessage()
             ];
         }
 
         return [
             'connector' => 'Google',
             'success' => true,
-            'message' => 'The Google account was signed out everywhere.'
+            'message' => (
+                $outcome['succeeded'] > 1
+                ? "{$outcome['succeeded']} Google accounts linked to this person were signed out everywhere."
+                : 'The Google account was signed out everywhere.'
+            ) . static::describeMissingAccounts($outcome)
         ];
     }
 
     /**
-     * Give a person's Google account a random password that nobody sees when
-     * their Slate account is locked. Kept apart from onAccountLocked so that
+     * Give every Google account linked to a person a random password that
+     * nobody sees when their Slate account is locked. Kept apart from onAccountLocked so that
      * each succeeds, fails and is reported on its own.
      *
      * @return array|null outcome, or null when turned off or not configured
@@ -115,9 +135,9 @@ class Connector extends AbstractConnector implements ISynchronize
         $hasMutex = false;
 
         try {
-            $userKey = static::getGooglePasswordUserKey($Person);
+            $userKeys = static::getGooglePasswordUserKeys($Person);
 
-            if (!$userKey) {
+            if (!$userKeys) {
                 return [
                     'connector' => 'Google password',
                     'success' => false,
@@ -125,18 +145,32 @@ class Connector extends AbstractConnector implements ISynchronize
                 ];
             }
 
+            // without this, no password can be set
+            API::getAccessToken(API::USER_SCOPE);
+
             // Wait for a password that is on its way to Google, so that this
             // one lands last. Go ahead regardless if that takes too long.
-            $hasMutex = static::acquirePasswordMutex($Person->ID, API::$passwordTimeout + 5);
+            $hasMutex = static::acquirePasswordMutex($Person->ID, static::getTimeLimit($userKeys, API::$passwordTimeout) + 5);
 
-            API::setUserPassword($userKey, bin2hex(random_bytes(32)));
+            $outcome = static::forEachAccount($userKeys, API::$passwordTimeout, function ($userKey, $timeout) {
+                API::setUserPassword($userKey, bin2hex(random_bytes(32)), $timeout);
+            });
+            static::logMissingAccounts($Person->ID, $outcome);
+
+            if ($outcome['failure']) {
+                throw $outcome['failure'];
+            }
         } catch (\Throwable $e) {
             static::logPasswordFailure('Could not replace the Google password of a locked person', $Person->ID, $e);
 
             return [
                 'connector' => 'Google password',
                 'success' => false,
-                'message' => 'Google did not confirm that the password was replaced: ' . $e->getMessage()
+                'message' => (
+                    count($userKeys ?? []) > 1
+                    ? 'Google did not confirm that the password of every Google account linked to this person was replaced: '
+                    : 'Google did not confirm that the password was replaced: '
+                ) . $e->getMessage()
             ];
         } finally {
             if ($hasMutex) {
@@ -147,7 +181,11 @@ class Connector extends AbstractConnector implements ISynchronize
         return [
             'connector' => 'Google password',
             'success' => true,
-            'message' => 'The Google password was replaced with a random one. It stays that way until the person sets a new password in Slate.'
+            'message' => (
+                $outcome['succeeded'] > 1
+                ? "The passwords of {$outcome['succeeded']} Google accounts linked to this person were replaced with random ones. They stay that way until the person sets a new password in Slate."
+                : 'The Google password was replaced with a random one. It stays that way until the person sets a new password in Slate.'
+            ) . static::describeMissingAccounts($outcome)
         ];
     }
 
@@ -252,7 +290,7 @@ class Connector extends AbstractConnector implements ISynchronize
             return;
         }
 
-        if (!$userKey = static::getGooglePasswordUserKey($User)) {
+        if (!$userKeys = static::getGooglePasswordUserKeys($User)) {
             Logger::getLogger()->info('Did not push a password to Google, because no Google account is linked', [
                 'personId' => $User->ID
             ]);
@@ -268,7 +306,7 @@ class Connector extends AbstractConnector implements ISynchronize
         // get this from Google before others have to wait for the mutex
         API::getAccessToken(API::USER_SCOPE);
 
-        if (!static::acquirePasswordMutex($User->ID, API::$passwordTimeout + 5)) {
+        if (!static::acquirePasswordMutex($User->ID, static::getTimeLimit($userKeys, API::$passwordTimeout) + 5)) {
             throw new \RuntimeException('Another request is changing the password', 409);
         }
 
@@ -285,14 +323,128 @@ class Connector extends AbstractConnector implements ISynchronize
                 return;
             }
 
-            API::setUserPassword($userKey, static::$pendingPasswords[$key]['password']);
+            $outcome = static::forEachAccount($userKeys, API::$passwordTimeout, function ($userKey, $timeout) use ($key) {
+                API::setUserPassword($userKey, static::$pendingPasswords[$key]['password'], $timeout);
+            });
         } finally {
             static::releasePasswordMutex($User->ID);
         }
 
+        static::logMissingAccounts($User->ID, $outcome);
+
+        if ($outcome['failure']) {
+            throw $outcome['failure'];
+        }
+
         Logger::getLogger()->info('Set a Google password to the one set in Slate', [
-            'personId' => $User->ID
+            'personId' => $User->ID,
+            'accounts' => $outcome['succeeded']
         ]);
+    }
+
+    /**
+     * Do something with each of a person's Google accounts, whatever happens
+     * with the others.
+     *
+     * An account that Google does not know is no failure if another one
+     * succeeded: people keep the mappings of accounts that were deleted.
+     *
+     * The first account gets the full timeout. The others share what is left
+     * of the time limit, so that more accounts do not mean a longer wait.
+     *
+     * @param string[] $userKeys
+     * @param int $timeout for one account, in seconds
+     * @param \Closure $action takes a user key and a timeout; must not hold a password, which a debugger or logger could print
+     *
+     * @return array numbers of accounts that succeeded and are missing, and failure: a Throwable or null
+     */
+    protected static function forEachAccount(array $userKeys, $timeout, \Closure $action)
+    {
+        $deadline = microtime(true) + static::getTimeLimit($userKeys, $timeout);
+        $succeeded = 0;
+        $missing = [];
+        $failures = [];
+
+        foreach (array_values($userKeys) as $i => $userKey) {
+            $secondsLeft = $deadline - microtime(true);
+
+            if ($i > 0 && $secondsLeft < 1) {
+                $failures[] = new \RuntimeException('Google took too long to get to every account');
+                continue;
+            }
+
+            try {
+                $action($userKey, $i === 0 ? $timeout : (int)min($timeout, max(1, $secondsLeft / (count($userKeys) - $i))));
+                $succeeded++;
+            } catch (\Throwable $e) {
+                if ($e->getCode() === 404) {
+                    $missing[] = $e;
+                } else {
+                    $failures[] = $e;
+                }
+            }
+        }
+
+        $failure = null;
+
+        if ($failures || !$succeeded) {
+            $errors = array_merge($failures, $missing);
+            $failure = $errors[0];
+
+            if (count($userKeys) > 1) {
+                $failure = new \RuntimeException(
+                    sprintf(
+                        '%u of %u accounts succeeded, %u failed and %u were not found. %s',
+                        $succeeded,
+                        count($userKeys),
+                        count($failures),
+                        count($missing),
+                        implode('; ', array_unique(array_map(function ($e) {
+                            return $e->getMessage();
+                        }, $errors)))
+                    ),
+                    // no code means no answer from Google, for any of them
+                    $succeeded ? 207 : max(array_map(function ($e) {
+                        return (int)$e->getCode();
+                    }, $errors))
+                );
+            }
+        }
+
+        return [
+            'succeeded' => $succeeded,
+            'missing' => count($missing),
+            'failure' => $failure
+        ];
+    }
+
+    /**
+     * The longest that forEachAccount may take, in seconds
+     */
+    protected static function getTimeLimit(array $userKeys, $timeout)
+    {
+        return count($userKeys) > 1 ? $timeout * 2 : $timeout;
+    }
+
+    /**
+     * A failure says this itself
+     */
+    protected static function logMissingAccounts($personId, array $outcome)
+    {
+        if ($outcome['missing'] && !$outcome['failure']) {
+            Logger::getLogger()->warning('Google does not know every account that is linked to a person', [
+                'personId' => $personId,
+                'found' => $outcome['succeeded'],
+                'missing' => $outcome['missing']
+            ]);
+        }
+    }
+
+    protected static function describeMissingAccounts(array $outcome)
+    {
+        return $outcome['missing']
+            ? " Google no longer knows {$outcome['missing']} other linked account" . ($outcome['missing'] > 1 ? 's.' : '.')
+            : '';
     }
 
     /**
@@ -371,48 +523,56 @@ class Connector extends AbstractConnector implements ISynchronize
     }
 
     /**
-     * Get what Google's API can find a person's account by: the ID recorded
-     * when the account was matched, or else their email address at the domain
+     * Get what Google's API can find a person's accounts by: the IDs recorded
+     * when accounts were matched or created, or else their email address at
+     * the domain
      *
-     * @return string|null
+     * @return string[]
      */
-    protected static function getGoogleUserKey(IPerson $Person)
+    protected static function getGoogleUserKeys(IPerson $Person)
     {
-        if ($mappedId = static::getMappedGoogleId($Person)) {
-            return $mappedId;
+        if ($mappedIds = static::getMappedGoogleIds($Person)) {
+            return $mappedIds;
         }
 
         $DomainEmailPoint = API::getDomainEmail($Person);
 
-        return $DomainEmailPoint ? (string)$DomainEmailPoint->address : null;
+        return $DomainEmailPoint ? [(string)$DomainEmailPoint->address] : [];
     }
 
     /**
-     * Like getGoogleUserKey, but goes by email address only if the site has
+     * Like getGoogleUserKeys, but goes by email address only if the site has
      * decided that those can be trusted for setting a password
      *
-     * @return string|null
+     * @return string[]
      */
-    protected static function getGooglePasswordUserKey(IPerson $Person)
+    protected static function getGooglePasswordUserKeys(IPerson $Person)
     {
         return static::$pushPasswordsByEmail
-            ? static::getGoogleUserKey($Person)
-            : static::getMappedGoogleId($Person);
+            ? static::getGoogleUserKeys($Person)
+            : static::getMappedGoogleIds($Person);
     }
 
     /**
-     * @return string|null
+     * Newest first. There can be several: when an account is deleted at
+     * Google and a new one is made, the old mapping stays.
+     *
+     * @return string[]
      */
-    protected static function getMappedGoogleId(IPerson $Person)
+    protected static function getMappedGoogleIds(IPerson $Person)
     {
-        $Mapping = Mapping::getByWhere([
+        $Mappings = Mapping::getAllByWhere([
             'ContextClass' => $Person->getRootClass(),
             'ContextID' => $Person->ID,
             'Connector' => static::getConnectorId(),
             'ExternalKey' => 'user[id]'
+        ], [
+            'order' => ['ID' => 'DESC']
         ]);
 
-        return $Mapping && $Mapping->ExternalIdentifier ? (string)$Mapping->ExternalIdentifier : null;
+        return array_values(array_filter(array_map(function ($Mapping) {
+            return (string)$Mapping->ExternalIdentifier;
+        }, $Mappings)));
     }
 
 
