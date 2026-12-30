@@ -544,7 +544,8 @@ class Connector extends AbstractConnector implements ISynchronize
         $slateUsers = [];
         $slateOnlyUsers = [];
 
-        foreach (User::getAllByWhere('Username IS NOT NULL AND AccountLevel != "Disabled"') AS $User) {
+        // nobody whose Slate login is off gets a Google account, or has theirs changed or mapped
+        foreach (User::getAllByWhere('Username IS NOT NULL AND AccountLevel NOT IN ("Disabled", "Contact")') AS $User) {
             $slateUsers[] = $User->Username;
             $googleUser = null;
             $results['analyzed']['local']++;
