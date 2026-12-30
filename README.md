@@ -11,6 +11,7 @@ This module uses **Domain-Wide Delegation** so that an administrator can connect
 - Push Users
     - Create Google accounts for Slate users
     - Discover existing Google accounts and match them to Slate users
+    - Keep one mapping per person: a mapping to a Google account that no longer exists is replaced once another account is found or created. If a person is mapped to several existing accounts, all are kept and the job log has a warning
 - Create Calender Events
     - [Create Section Event](http://forum.slate.is/t/gsuite-section-calendar-events/206) link added to section homepages automates creating a Google Calendar event with all students and teachers for the section added as guests and a Google Meet link attached
 - Sign Out Locked Accounts
@@ -93,10 +94,11 @@ Access the **Create Section Event** button from the sidebar on any section's hom
 
 ## Tests
 
-`tests/password-push.php` runs the password push and the lock handlers against a fake Google and a fake database. It needs only PHP 8.2 or later with curl:
+`tests/password-push.php` runs the password push and the lock handlers against a fake Google and a fake database, and `tests/push-users.php` does so for the mappings that Push Users keeps. They need only PHP 8.2 or later with curl:
 
 ```bash
 docker run --rm -v "$PWD:/c:ro" php:8.3-cli php /c/tests/password-push.php
+docker run --rm -v "$PWD:/c:ro" php:8.3-cli php /c/tests/push-users.php
 ```
 
-Set `SLATE_USER_CLASS` to the path of Slate's `php-classes/Emergence/People/User.php` to run it with that class, and Slate's password requirements, in place of the test's own copies.
+Set `SLATE_USER_CLASS` to the path of Slate's `php-classes/Emergence/People/User.php` to run the first with that class, and Slate's password requirements, in place of the test's own copies.

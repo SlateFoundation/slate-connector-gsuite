@@ -401,18 +401,34 @@ class Connector extends AbstractConnector implements ISynchronize
     }
 
     /**
+     * Get the Google ID a person is linked to, by their newest link if they
+     * have several
+     *
      * @return string|null
      */
     protected static function getMappedGoogleId(IPerson $Person)
     {
-        $Mapping = Mapping::getByWhere([
+        $Mappings = static::getGoogleMappings($Person);
+        $Mapping = reset($Mappings);
+
+        return $Mapping && $Mapping->ExternalIdentifier ? (string)$Mapping->ExternalIdentifier : null;
+    }
+
+    /**
+     * Get all links between a person and Google accounts, newest first
+     *
+     * @return Mapping[]
+     */
+    protected static function getGoogleMappings(IPerson $Person)
+    {
+        return Mapping::getAllByWhere([
             'ContextClass' => $Person->getRootClass(),
             'ContextID' => $Person->ID,
             'Connector' => static::getConnectorId(),
             'ExternalKey' => 'user[id]'
+        ], [
+            'order' => ['ID' => 'DESC']
         ]);
-
-        return $Mapping && $Mapping->ExternalIdentifier ? (string)$Mapping->ExternalIdentifier : null;
     }
 
 
@@ -517,6 +533,12 @@ class Connector extends AbstractConnector implements ISynchronize
         ]);
         $results['analyzed']['remote'] = count($googleUsers);
 
+        // every mapping would look stale
+        if (!$googleUsers) {
+            $Job->error('Stopped without changing anything, because Google Workspace returned no users');
+            return $results;
+        }
+
 
         // iterate over Slate users
         $slateUsers = [];
@@ -532,15 +554,15 @@ class Connector extends AbstractConnector implements ISynchronize
             $DomainEmailPoint = API::getDomainEmail($User);
 
             // try to match existing remote user by mapped id
-            $Mapping = Mapping::getByWhere([
-                'ContextClass' => $User->getRootClass(),
-                'ContextID' => $User->ID,
-                'Connector' => static::getConnectorId(),
-                'ExternalKey' => 'user[id]'
-            ]);
+            $Mappings = static::getGoogleMappings($User);
+            $LiveMapping = null;
 
-            if ($Mapping && array_key_exists($Mapping->ExternalIdentifier, $googleIds)) {
-                $googleUser = $googleUsers[$googleIds[$Mapping->ExternalIdentifier]];
+            foreach ($Mappings AS $Mapping) {
+                if (array_key_exists((string)$Mapping->ExternalIdentifier, $googleIds)) {
+                    $LiveMapping = $Mapping;
+                    $googleUser = $googleUsers[$googleIds[$Mapping->ExternalIdentifier]];
+                    break;
+                }
             }
 
 
@@ -585,20 +607,22 @@ class Connector extends AbstractConnector implements ISynchronize
 
 
                 // save matched mapping if an existing one wasn't used to find the local user
-                if (!$Mapping) {
+                if (!$Mappings) {
                     $Job->notice('Mapping external identifier {googleId} to user {username}', [
                         'googleId' => $googleUser['id'],
                         'username' => $User->Username
                     ]);
                     $results['mapping']['saved-from-match']++;
 
-                    $Mapping = Mapping::create([
+                    Mapping::create([
                         'Context' => $User,
                         'Source' => 'matching',
                         'Connector' => static::getConnectorId(),
                         'ExternalKey' => 'user[id]',
                         'ExternalIdentifier' => $googleUser['id']
                     ], !$pretend);
+                } else {
+                    static::cleanGoogleMappings($Job, $User, $Mappings, $LiveMapping, $googleUser['id'], 'matching', $googleIds, $results, $pretend);
                 }
 
 
@@ -677,6 +701,10 @@ class Connector extends AbstractConnector implements ISynchronize
                     'username' => $User->Username
                 ]);
                 $results['outcome']['created']++;
+
+                if ($Mappings) {
+                    static::cleanGoogleMappings($Job, $User, $Mappings, null, null, 'creation', $googleIds, $results, $pretend);
+                }
             } else {
                 try {
                     $googleResponse = API::createUser([
@@ -702,15 +730,20 @@ class Connector extends AbstractConnector implements ISynchronize
                         'googleId' => $googleResponse['id']
                     ]);
                     $results['outcome']['created']++;
-                    $results['mapping']['saved-from-create']++;
 
-                    $Mapping = Mapping::create([
-                        'Context' => $User,
-                        'Source' => 'creation',
-                        'Connector' => static::getConnectorId(),
-                        'ExternalKey' => 'user[id]',
-                        'ExternalIdentifier' => $googleResponse['id']
-                    ], true);
+                    if (!$Mappings) {
+                        $results['mapping']['saved-from-create']++;
+
+                        Mapping::create([
+                            'Context' => $User,
+                            'Source' => 'creation',
+                            'Connector' => static::getConnectorId(),
+                            'ExternalKey' => 'user[id]',
+                            'ExternalIdentifier' => $googleResponse['id']
+                        ], true);
+                    } elseif (!empty($googleResponse['id'])) {
+                        static::cleanGoogleMappings($Job, $User, $Mappings, null, $googleResponse['id'], 'creation', $googleIds, $results, $pretend);
+                    }
                 } else {
                     $Job->error('Failed to create user {username}, received error from Google: {error}', [
                         'username' => $User->Username,
@@ -733,5 +766,88 @@ class Connector extends AbstractConnector implements ISynchronize
         }
 
         return $results;
+    }
+
+    /**
+     * Leave a person who already has mappings with a single one, to the Google
+     * account that was found or created for them
+     *
+     * @param Mapping[] $Mappings all of the person's, newest first
+     * @param Mapping|null $LiveMapping the one to keep, or null to point the newest at $googleId
+     * @param string|null $googleId null if the account would only be created without $pretend
+     * @param string $source how the account was found, for a mapping that is replaced
+     * @param array $googleIds existing accounts, by Google ID
+     */
+    protected static function cleanGoogleMappings(
+        IJob $Job,
+        User $User,
+        array $Mappings,
+        ?Mapping $LiveMapping,
+        $googleId,
+        $source,
+        array $googleIds,
+        array &$results,
+        $pretend
+    ) {
+        $KeptMapping = $LiveMapping ?: reset($Mappings);
+
+        if (!$LiveMapping) {
+            // a Google account can only be mapped once, and taking it from
+            // someone else needs a person to look
+            $OtherMapping = $googleId ? Mapping::getByWhere([
+                'Connector' => static::getConnectorId(),
+                'ExternalKey' => 'user[id]',
+                'ExternalIdentifier' => $googleId
+            ]) : null;
+
+            if ($OtherMapping) {
+                $Job->warning('Not replacing stale mapping of user {username}, because Google id {googleId} is already mapped to {contextClass} #{contextId}', [
+                    'username' => $User->Username,
+                    'googleId' => $googleId,
+                    'contextClass' => $OtherMapping->ContextClass,
+                    'contextId' => $OtherMapping->ContextID
+                ]);
+                $results['mapping']['kept-stale-conflict']++;
+                return;
+            }
+
+            $Job->notice('Replacing stale mapping of user {username} from Google id {oldGoogleId} to {googleId}', [
+                'username' => $User->Username,
+                'oldGoogleId' => $KeptMapping->ExternalIdentifier,
+                'googleId' => $googleId ?: '(new account)'
+            ]);
+            $results['mapping'][$source == 'creation' ? 'replaced-from-create' : 'replaced-from-match']++;
+
+            if (!$pretend) {
+                $KeptMapping->Source = $source;
+                $KeptMapping->ExternalIdentifier = $googleId;
+                $KeptMapping->save();
+            }
+        }
+
+        foreach ($Mappings AS $Mapping) {
+            if ($Mapping === $KeptMapping) {
+                continue;
+            }
+
+            if (array_key_exists((string)$Mapping->ExternalIdentifier, $googleIds)) {
+                $Job->warning('User {username} is also mapped to existing Google id {googleId}, check which account is theirs', [
+                    'username' => $User->Username,
+                    'googleId' => $Mapping->ExternalIdentifier
+                ]);
+                $results['mapping']['kept-extra-live']++;
+                continue;
+            }
+
+            $Job->notice('Removing stale mapping of user {username} to Google id {googleId}', [
+                'username' => $User->Username,
+                'googleId' => $Mapping->ExternalIdentifier
+            ]);
+            $results['mapping']['removed-stale']++;
+
+            if (!$pretend) {
+                $Mapping->destroy();
+            }
+        }
     }
 }
