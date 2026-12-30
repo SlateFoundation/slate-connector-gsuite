@@ -239,6 +239,14 @@ namespace Emergence\People {
 
     if ($userClass = getenv('SLATE_USER_CLASS')) {
         require $userClass;
+
+        // these are next to it in Slate versions that have them
+        foreach (['UnacceptablePasswordException', 'PasswordRequirements'] as $class) {
+            $file = dirname($userClass, 3) . "/Slate/People/$class.php";
+            if (is_file($file)) {
+                require $file;
+            }
+        }
     } else {
         class User extends Person
         {
@@ -340,6 +348,13 @@ namespace {
     $chained = 0;
     User::$onPasswordSet = function () use (&$chained) { $chained++; };
     require "$root/php-config/Emergence/People/User.config.d/gsuite-password.php";
+
+    // the same for the requirements, which an older Slate never loads
+    $hasRequirements = class_exists(Slate\People\PasswordRequirements::class, false);
+    if (!$hasRequirements) {
+        eval('namespace Slate\People; class PasswordRequirements { public static $sources = []; }');
+    }
+    require "$root/php-config/Slate/People/PasswordRequirements.config.d/gsuite.php";
 
     $failures = 0;
     function check($what, $passed)
@@ -510,7 +525,9 @@ namespace {
     World::endRequest();
     check('gives up after three', count(World::$requests) === 3);
 
-    scenario("Passwords outside Google's limits");
+    scenario("Passwords outside Google's limits, from a Slate that does not refuse them");
+    $sources = Slate\People\PasswordRequirements::$sources;
+    Slate\People\PasswordRequirements::$sources = [];
     foreach (['7 chars', str_repeat('x', 101), 'pässword-long', "line\nbreak-long"] as $password) {
         $User = person();
         $User->setClearPassword($password);
@@ -519,6 +536,7 @@ namespace {
     }
     World::endRequest();
     check('are not sent', !World::sent('PATCH'));
+    Slate\People\PasswordRequirements::$sources = $sources;
 
     scenario('A lock');
     $User = person();
@@ -571,6 +589,43 @@ namespace {
     World::$mutexAvailable = false;
     $results = lock(person());
     check('goes ahead', $results['Google password']['success'] && World::sent('PATCH'));
+
+    scenario('The password requirements');
+    $source = Slate\People\PasswordRequirements::$sources['gsuite'];
+    Connector::$pushPasswords = false;
+    check('are none while the push is off', $source() === null);
+    Connector::$pushPasswords = true;
+    check("are Google's once it is on, also when that is set later", $source() === [
+        'minLength' => 8, 'maxLength' => 100, 'asciiOnly' => true, 'noOuterSpaces' => true
+    ]);
+
+    if ($hasRequirements) {
+        $User = person('google-1', sha1('old'));
+        $refused = [];
+        foreach (['seven77', str_repeat('x', 101), 'pass-wörd-1', ' space-first', 'space-last '] as $password) {
+            try {
+                $User->setClearPassword($password);
+            } catch (Slate\People\UnacceptablePasswordException $e) {
+                $refused[] = $password;
+            }
+        }
+        World::endRequest();
+        check('refuse what Google would, in Slate', count($refused) === 5);
+        check('leave the password as it was, and send nothing', $User->Password === sha1('old') && !World::$requests);
+        check('do not stop an old short password from logging in, or its hash from being upgraded',
+            $User->verifyPassword('old') && $User->Password[0] === '$');
+
+        $User->setTemporaryPassword();
+        $User->save();
+        World::endRequest();
+        check('are met by a generated password, which is sent', World::passwordsSent() === [$User->TemporaryPassword]);
+
+        Connector::$pushPasswords = false;
+        $User->setClearPassword('short');
+        check('are gone when the push is off', $User->verifyPassword('short'));
+    } else {
+        echo "  --    not run against Slate's own check: SLATE_USER_CLASS is not set to a version that has it\n";
+    }
 
     scenario('The clear password');
     World::$respond = function ($request) { return $request['method'] === 'PATCH' ? false : null; };

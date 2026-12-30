@@ -70,7 +70,7 @@ To turn it on:
     Slate\Connectors\GSuite\Connector::$pushPasswords = true;
     ```
 
-3. Consider setting `Emergence\People\User::$minPasswordLength` to at least 8, because Google refuses shorter passwords
+3. Tell people about the new password rule. While this is on, Slate refuses a new password that Google would refuse, and says why. It must have 8 to 100 ASCII characters, with no space at the start or the end. Passwords people have now keep working in Slate. This needs a Slate version that has `Slate\People\PasswordRequirements`; an older one accepts any password, and those that Google does not take are not sent
 
 To turn it off, remove the file or set the value to `false`. Google accounts keep the passwords they have, so a person who is locked at that time keeps the random one until it is reset in Google.
 
@@ -79,7 +79,8 @@ Turning it on changes no password by itself. A Google account gets the Slate pas
 What to know before turning it on:
 
 - **Google failures never affect Slate.** The push runs after the response has been sent, so the person sees no warning. The site log has a line with the person's ID and Google's reason, and never the password. The push is not tried again; the person has to set a new password in Slate once more
-- **Google's limits apply.** It takes 8 to 100 ASCII characters. Anything else is not sent, and the Google account keeps its old password
+- **Google can still refuse a password that Slate accepted.** Slate cannot check Google's list of weak passwords, a longer minimum length or a ban on reuse set in the Google Admin console, or Google's record of old passwords. In that case the new password works in Slate and the Google account keeps its old one. If your domain asks for more than 8 characters, set `Emergence\People\User::$minPasswordLength` to the same number
+- **The password rule is for everyone on the site**, also people without a Google account
 - **Administrators are not treated differently.** Google lets only a super administrator change another administrator's password, so it depends on the role of `API::$adminUser`. If that is a super administrator, the Slate password of a mapped Google administrator opens Google as well
 - **Slate administrators gain reach.** Whoever can set a person's password in Slate can set it on that person's Google account
 - **Google may keep existing sessions.** The API does not promise that a new password ends them. Only locking also signs the person out
@@ -98,4 +99,4 @@ Access the **Create Section Event** button from the sidebar on any section's hom
 docker run --rm -v "$PWD:/c:ro" php:8.3-cli php /c/tests/password-push.php
 ```
 
-Set `SLATE_USER_CLASS` to the path of Slate's `php-classes/Emergence/People/User.php` to run it with that class in place of the test's own copy.
+Set `SLATE_USER_CLASS` to the path of Slate's `php-classes/Emergence/People/User.php` to run it with that class, and Slate's password requirements, in place of the test's own copies.

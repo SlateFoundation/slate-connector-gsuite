@@ -259,7 +259,8 @@ class Connector extends AbstractConnector implements ISynchronize
             return;
         }
 
-        // Google's limits: 8 to 100 ASCII characters
+        // Slate has refused these already, unless it is a version without
+        // PasswordRequirements
         if (!preg_match('/^[\x20-\x7E]{8,100}$/D', static::$pendingPasswords[$key]['password'])) {
             throw new \UnexpectedValueException('Google only accepts passwords of 8 to 100 ASCII characters', 400);
         }
@@ -340,6 +341,28 @@ class Connector extends AbstractConnector implements ISynchronize
             'exceptionClass' => get_class($e),
             'exceptionMessage' => $e->getMessage()
         ]);
+    }
+
+    /**
+     * What Slate has to ask of a new password so that Google takes it too,
+     * for Slate\People\PasswordRequirements: Google's documented limits, as
+     * far as they can be checked here
+     *
+     * @see https://developers.google.com/workspace/admin/directory/reference/rest/v1/users
+     * @see https://support.google.com/accounts/answer/32040
+     */
+    public static function getPasswordRequirements()
+    {
+        if (!static::$pushPasswords) {
+            return null;
+        }
+
+        return [
+            'minLength' => 8,
+            'maxLength' => 100,
+            'asciiOnly' => true,
+            'noOuterSpaces' => true
+        ];
     }
 
     protected static function isConfigured()
