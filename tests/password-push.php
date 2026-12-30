@@ -21,7 +21,7 @@ namespace {
     {
         public static $rows = [];      // ID => saved password hash
         public static $locked = [];    // IDs
-        public static $mappings = [];  // ID => Google id
+        public static $mappings = [];  // ID => Google id, or several from oldest to newest
         public static $mutexes = [];
         public static $mutexAvailable = true;
         public static $requests = [];  // what reached Google
@@ -166,14 +166,20 @@ namespace Emergence\Connectors {
     {
         public $ExternalIdentifier;
 
-        public static function getByWhere($conditions)
+        public static function getAllByWhere($conditions, $options = [])
         {
-            if (!isset(\World::$mappings[$conditions['ContextID']])) {
-                return null;
-            }
-            $Mapping = new self();
-            $Mapping->ExternalIdentifier = \World::$mappings[$conditions['ContextID']];
-            return $Mapping;
+            $Mappings = array_map(function ($googleId) {
+                $Mapping = new self();
+                $Mapping->ExternalIdentifier = $googleId;
+                return $Mapping;
+            }, (array)(\World::$mappings[$conditions['ContextID']] ?? []));
+
+            return ($options['order'] ?? null) === ['ID' => 'DESC'] ? array_reverse($Mappings) : $Mappings;
+        }
+
+        public static function getByWhere($conditions, $options = [])
+        {
+            return static::getAllByWhere($conditions, $options)[0] ?? null;
         }
     }
 }
@@ -486,6 +492,17 @@ namespace {
     $User->save();
     World::endRequest();
     check('is found by address if the site allows it', strrchr(World::sent('PATCH')[0]['url'], '/') === '/some.one%40example.org');
+
+    scenario('A person with several mappings');
+    $User = person(['google-old', 'google-new']);
+    $User->setClearPassword(SECRET);
+    $User->save();
+    World::endRequest();
+    check('has the password sent to the newest only', array_column(World::sent('PATCH'), 'url') === ['https://www.googleapis.com/admin/directory/v1/users/google-new']);
+    World::$requests = [];
+    lock($User);
+    check('has the newest only locked', count(World::sent('PATCH')) === 1 && count(World::sent('PATCH', '/google-new')) === 1);
+    check('has the newest only signed out', count(World::sent('POST', '/signOut')) === 1 && count(World::sent('POST', '/google-new/signOut')) === 1);
 
     foreach ([
         'no answer' => false,
